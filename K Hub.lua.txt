@@ -18,7 +18,10 @@ local function IsCurrentRun()
     return Env.YakanReelGuiRun == ThisRun
 end
 
-local ReelMethods = { "Normal", "Instant" }
+local ReelMethods = {
+    "Normal",
+    "Instant",
+}
 
 local State = {
     AutoReelFish = false,
@@ -37,10 +40,12 @@ local Runtime = {
     SavedLighting = nil,
     SavedTerrain = nil,
     SavedQuality = nil,
-    LastRamClean = os.clock(),
+    SavedParts = {},
+    SavedCast = {},
+    SavedEffects = {},
+    SavedEmitters = {},
+    LastRamClean = 0,
 }
-
-local ICON_ID = "104348302079738"
 
 local function GetReelController()
     if Runtime.ReelController then
@@ -50,7 +55,10 @@ local function GetReelController()
         local clientFolder = ReplicatedStorage:FindFirstChild("client")
         local legacyFolder = clientFolder and clientFolder:FindFirstChild("legacyControllers")
         local reelModule = legacyFolder and legacyFolder:FindFirstChild("ReelController")
-        return reelModule and require(reelModule) or nil
+        if reelModule then
+            return require(reelModule)
+        end
+        return nil
     end)
     if ok and type(mod) == "table" then
         Runtime.ReelController = mod
@@ -61,7 +69,7 @@ end
 task.spawn(function()
     while IsCurrentRun() and not Runtime.ReelController do
         GetReelController()
-        task.wait(2)
+        task.wait(1.5)
     end
 end)
 
@@ -73,7 +81,33 @@ local function RestoreMinigameSpeed()
     end)
 end
 
-local ReelBindName = "YakanAutoReel_" .. tostring(math.random(100000, 999999))
+local ReelBindName = "YakanAutoReelOnly_" .. tostring(math.random(100000, 999999))
+
+local function PruneDeadRefs(tbl)
+    for obj in pairs(tbl) do
+        if not obj.Parent then
+            tbl[obj] = nil
+        end
+    end
+end
+
+local function PerformRamClean()
+    for _, tbl in ipairs({ Runtime.SavedParts, Runtime.SavedCast, Runtime.SavedEffects, Runtime.SavedEmitters }) do
+        PruneDeadRefs(tbl)
+    end
+    pcall(collectgarbage, "step")
+    Runtime.LastRamClean = os.clock()
+end
+
+task.spawn(function()
+    Runtime.LastRamClean = os.clock()
+    while IsCurrentRun() do
+        task.wait(15)
+        if State.AutoCleanRam and (os.clock() - Runtime.LastRamClean >= 300) then
+            PerformRamClean()
+        end
+    end
+end)
 
 local function IsEffect(d)
     return d:IsA("ParticleEmitter")
@@ -88,23 +122,38 @@ local function IsPostFx(d)
     return d:IsA("PostEffect") or d:IsA("Atmosphere") or d:IsA("Clouds")
 end
 
-local function TrimInstance(d)
+local function AntiLagInstance(d)
     if not Runtime.AntiLagApplied then return end
-    if d:IsA("BasePart") and not d:IsA("Terrain") then
-        pcall(function()
-            d.Material = Enum.Material.SmoothPlastic
-            d.CastShadow = false
-        end)
-    elseif IsEffect(d) or IsPostFx(d) then
-        pcall(function()
-            d.Enabled = false
-        end)
+    if d:IsA("BasePart") then
+        if d:IsA("Terrain") then return end
+        if d.Material ~= Enum.Material.SmoothPlastic or d.CastShadow then
+            Runtime.SavedParts[d] = d.Material
+            Runtime.SavedCast[d] = d.CastShadow
+            pcall(function()
+                d.Material = Enum.Material.SmoothPlastic
+                d.CastShadow = false
+            end)
+        end
+    elseif IsEffect(d) then
+        if d.Enabled then
+            Runtime.SavedEmitters[d] = true
+            pcall(function() d.Enabled = false end)
+        end
+    elseif IsPostFx(d) then
+        if d.Enabled then
+            Runtime.SavedEffects[d] = true
+            pcall(function() d.Enabled = false end)
+        end
     end
 end
 
 local function ApplyAntiLag()
     if Runtime.AntiLagApplied then return end
     Runtime.AntiLagApplied = true
+    Runtime.SavedParts = {}
+    Runtime.SavedCast = {}
+    Runtime.SavedEffects = {}
+    Runtime.SavedEmitters = {}
 
     Runtime.SavedLighting = {
         GlobalShadows = Lighting.GlobalShadows,
@@ -141,21 +190,23 @@ local function ApplyAntiLag()
         end)
     end
 
-    task.spawn(function()
-        local descendants = workspace:GetDescendants()
-        for i = 1, #descendants do
-            if not IsCurrentRun() or not Runtime.AntiLagApplied then return end
-            TrimInstance(descendants[i])
-            if i % 600 == 0 then
-                task.wait()
-            end
-        end
-    end)
+    for _, d in ipairs(workspace:GetDescendants()) do
+        AntiLagInstance(d)
+    end
 
     if Runtime.AntiLagConn then
         Runtime.AntiLagConn:Disconnect()
     end
-    Runtime.AntiLagConn = workspace.DescendantAdded:Connect(TrimInstance)
+    Runtime.AntiLagConn = workspace.DescendantAdded:Connect(AntiLagInstance)
+end
+
+local function RestoreProps(tbl, prop)
+    for obj, value in pairs(tbl) do
+        if obj.Parent then
+            pcall(function() obj[prop] = value end)
+        end
+    end
+    table.clear(tbl)
 end
 
 local function RestoreAntiLag()
@@ -179,9 +230,9 @@ local function RestoreAntiLag()
     end
 
     if Runtime.SavedQuality then
-        local q = Runtime.SavedQuality
+        local quality = Runtime.SavedQuality
         pcall(function()
-            settings().Rendering.QualityLevel = q
+            settings().Rendering.QualityLevel = quality
         end)
         Runtime.SavedQuality = nil
     end
@@ -198,33 +249,25 @@ local function RestoreAntiLag()
         end)
         Runtime.SavedTerrain = nil
     end
+
+    RestoreProps(Runtime.SavedParts, "Material")
+    RestoreProps(Runtime.SavedCast, "CastShadow")
+    RestoreProps(Runtime.SavedEffects, "Enabled")
+    RestoreProps(Runtime.SavedEmitters, "Enabled")
 end
 
-local function PerformRamClean()
-    pcall(collectgarbage, "step")
-    Runtime.LastRamClean = os.clock()
-end
-
-task.spawn(function()
-    while IsCurrentRun() do
-        task.wait(30)
-        if State.AutoCleanRam and (os.clock() - Runtime.LastRamClean >= 300) then
-            PerformRamClean()
-        end
-    end
-end)
-
-local function GetNextItem(list, current)
+local function GetNextItem(list, current, fallback)
     for i, v in ipairs(list) do
         if v == current then
             return list[(i % #list) + 1]
         end
     end
-    return list[1]
+    return list[1] or fallback
 end
 
 local function HandleReelAssist()
-    if not State.AutoReelFish or not IsCurrentRun() then return end
+    if not State.AutoReelFish then return end
+    if not IsCurrentRun() then return end
 
     local controller = Runtime.ReelController
     if not controller then return end
@@ -284,28 +327,29 @@ local function UnbindReelAssist()
 end
 
 local function NewCorner(parent, radius)
-    local c = Instance.new("UICorner")
-    c.CornerRadius = UDim.new(0, radius)
-    c.Parent = parent
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, radius)
+    corner.Parent = parent
+    return corner
 end
 
 local function NewStroke(parent, color, thickness, transparency)
-    local s = Instance.new("UIStroke")
-    s.Color = color
-    s.Thickness = thickness
-    s.Transparency = transparency
-    s.Parent = parent
-    return s
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = color
+    stroke.Thickness = thickness
+    stroke.Transparency = transparency
+    stroke.Parent = parent
+    return stroke
 end
 
-local function NewButton(parent, y, height, text, textSize)
+local function NewButton(parent, y, height, text, textSize, bold)
     local btn = Instance.new("TextButton")
     btn.Size = UDim2.new(1, -20, 0, height)
     btn.Position = UDim2.fromOffset(10, y)
     btn.BackgroundColor3 = Color3.fromRGB(27, 29, 35)
     btn.BorderSizePixel = 0
     btn.Text = text
-    btn.Font = Enum.Font.GothamMedium
+    btn.Font = bold and Enum.Font.GothamBold or Enum.Font.GothamMedium
     btn.TextSize = textSize
     btn.TextColor3 = Color3.fromRGB(210, 214, 224)
     btn.AutoButtonColor = false
@@ -313,45 +357,6 @@ local function NewButton(parent, y, height, text, textSize)
     NewCorner(btn, 5)
     local stroke = NewStroke(btn, Color3.fromRGB(52, 55, 66), 1, 0.25)
     return btn, stroke
-end
-
-local function ApplyIconImage(iconBtn, fallbackLabel)
-    local sources = {
-        "rbxassetid://" .. ICON_ID,
-        "rbxthumb://type=Asset&id=" .. ICON_ID .. "&w=150&h=150",
-    }
-
-    local function trySource(idx)
-        if not IsCurrentRun() or not iconBtn.Parent then return end
-        local uri = sources[idx]
-        if not uri then
-            fallbackLabel.Visible = true
-            return
-        end
-        pcall(function()
-            iconBtn.Image = uri
-        end)
-    end
-
-    trySource(1)
-
-    iconBtn:GetPropertyChangedSignal("IsLoaded"):Connect(function()
-        if iconBtn.IsLoaded then
-            fallbackLabel.Visible = false
-        end
-    end)
-
-    task.delay(2.5, function()
-        if not IsCurrentRun() or not iconBtn.Parent then return end
-        if not iconBtn.IsLoaded then
-            trySource(2)
-        end
-    end)
-
-    task.delay(6, function()
-        if not IsCurrentRun() or not iconBtn.Parent then return end
-        fallbackLabel.Visible = not iconBtn.IsLoaded
-    end)
 end
 
 local function createAutoReelUI()
@@ -372,30 +377,20 @@ local function createAutoReelUI()
     local iconBtn = Instance.new("ImageButton")
     iconBtn.Name = "ToggleIcon"
     iconBtn.Size = UDim2.fromOffset(42, 42)
-    iconBtn.Position = UDim2.new(0, 20, 0.5, -135)
+    iconBtn.Position = UDim2.new(0, 20, 0.5, -142)
     iconBtn.BackgroundColor3 = Color3.fromRGB(22, 24, 30)
     iconBtn.BorderSizePixel = 0
+    iconBtn.Image = "rbxassetid://104348302079738"
     iconBtn.ScaleType = Enum.ScaleType.Crop
     iconBtn.AutoButtonColor = false
     iconBtn.Parent = gui
     NewCorner(iconBtn, 10)
     local iconStroke = NewStroke(iconBtn, Color3.fromRGB(82, 87, 104), 1, 0.2)
 
-    local fallbackLabel = Instance.new("TextLabel")
-    fallbackLabel.Size = UDim2.fromScale(1, 1)
-    fallbackLabel.BackgroundTransparency = 1
-    fallbackLabel.Text = "AR"
-    fallbackLabel.Font = Enum.Font.GothamBold
-    fallbackLabel.TextSize = 13
-    fallbackLabel.TextColor3 = Color3.fromRGB(220, 224, 235)
-    fallbackLabel.Parent = iconBtn
-
-    ApplyIconImage(iconBtn, fallbackLabel)
-
     local panel = Instance.new("Frame")
     panel.Name = "Panel"
     panel.Size = UDim2.fromOffset(208, 174)
-    panel.Position = UDim2.new(0, 20, 0.5, -84)
+    panel.Position = UDim2.new(0, 20, 0.5, -88)
     panel.BackgroundColor3 = Color3.fromRGB(18, 19, 23)
     panel.BorderSizePixel = 0
     panel.Parent = gui
@@ -458,7 +453,7 @@ local function createAutoReelUI()
             btnStroke.Color = Color3.fromRGB(52, 55, 66)
         end
 
-        methodBtn.Text = "Method: " .. State.ReelMethod
+        methodBtn.Text = "Method: " .. tostring(State.ReelMethod)
         if State.ReelMethod == "Instant" then
             methodBtn.BackgroundColor3 = Color3.fromRGB(58, 48, 86)
             methodBtn.TextColor3 = Color3.fromRGB(240, 236, 255)
@@ -513,7 +508,7 @@ local function createAutoReelUI()
     end)
 
     methodBtn.Activated:Connect(function()
-        State.ReelMethod = GetNextItem(ReelMethods, State.ReelMethod)
+        State.ReelMethod = GetNextItem(ReelMethods, State.ReelMethod, "Normal")
         Runtime.LastInstantFinish = nil
         refreshUI()
     end)
@@ -536,7 +531,8 @@ local function createAutoReelUI()
         refreshUI()
     end)
 
-    local iconDragging, iconMoved = false, false
+    local iconDragging = false
+    local iconMoved = false
     local iconDragStart, iconStartPos, iconTouch
 
     iconBtn.InputBegan:Connect(function(input)
@@ -584,7 +580,9 @@ local function createAutoReelUI()
             local isMove = input.UserInputType == Enum.UserInputType.MouseMovement or input == iconTouch
             if isMove then
                 local delta = input.Position - iconDragStart
-                if delta.Magnitude > 6 then iconMoved = true end
+                if delta.Magnitude > 6 then
+                    iconMoved = true
+                end
                 local size = iconBtn.AbsoluteSize
                 local x = math.clamp(iconStartPos.X.Offset + delta.X, 6, math.max(6, vp.X - size.X - 6))
                 local y = math.clamp(iconStartPos.Y.Offset + delta.Y, 6, math.max(6, vp.Y - size.Y - 6))
