@@ -40,6 +40,8 @@ local Runtime = {
     LastRamClean = os.clock(),
 }
 
+local ICON_ID = "104348302079738"
+
 local function GetReelController()
     if Runtime.ReelController then
         return Runtime.ReelController
@@ -191,3 +193,451 @@ local function RestoreAntiLag()
             terrain.WaterWaveSize = saved.WaterWaveSize
             terrain.WaterWaveSpeed = saved.WaterWaveSpeed
             terrain.WaterReflectance = saved.WaterReflectance
+            terrain.WaterTransparency = saved.WaterTransparency
+            terrain.Decoration = saved.Decoration
+        end)
+        Runtime.SavedTerrain = nil
+    end
+end
+
+local function PerformRamClean()
+    pcall(collectgarbage, "step")
+    Runtime.LastRamClean = os.clock()
+end
+
+task.spawn(function()
+    while IsCurrentRun() do
+        task.wait(30)
+        if State.AutoCleanRam and (os.clock() - Runtime.LastRamClean >= 300) then
+            PerformRamClean()
+        end
+    end
+end)
+
+local function GetNextItem(list, current)
+    for i, v in ipairs(list) do
+        if v == current then
+            return list[(i % #list) + 1]
+        end
+    end
+    return list[1]
+end
+
+local function HandleReelAssist()
+    if not State.AutoReelFish or not IsCurrentRun() then return end
+
+    local controller = Runtime.ReelController
+    if not controller then return end
+
+    local Reel = controller.ActiveReel
+    if not Reel or Reel.active == false then
+        Runtime.LastInstantFinish = nil
+        return
+    end
+
+    if type(Reel.fishPosition) == "number" then
+        Reel.barPosition = math.clamp(Reel.fishPosition, 0, 1)
+    end
+
+    local core = Reel.core
+    if core and core.rod then
+        core.rod.CurrentVelocity = 0
+        core.rod.CurrentAcceleration = 0
+    end
+
+    Reel.perfect = true
+
+    if State.ReelMethod == "Instant" and Reel.ready and type(Reel.EndMinigame) == "function" then
+        local marker = tostring(Reel.base_seed or Reel.start or Reel)
+        if Runtime.LastInstantFinish ~= marker and not Runtime.InstantFinishBusy then
+            Runtime.LastInstantFinish = marker
+            Runtime.InstantFinishBusy = true
+            task.delay(0.15, function()
+                Runtime.InstantFinishBusy = false
+                if IsCurrentRun()
+                    and State.AutoReelFish
+                    and State.ReelMethod == "Instant"
+                    and controller.ActiveReel == Reel
+                    and Reel.active ~= false
+                then
+                    pcall(Reel.EndMinigame, Reel, true)
+                end
+            end)
+        end
+    end
+end
+
+local function BindReelAssist()
+    if Runtime.RenderBound then return end
+    Runtime.RenderBound = true
+    pcall(function()
+        RunService:BindToRenderStep(ReelBindName, Enum.RenderPriority.Last.Value, HandleReelAssist)
+    end)
+end
+
+local function UnbindReelAssist()
+    if not Runtime.RenderBound then return end
+    Runtime.RenderBound = false
+    pcall(function()
+        RunService:UnbindFromRenderStep(ReelBindName)
+    end)
+end
+
+local function NewCorner(parent, radius)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, radius)
+    c.Parent = parent
+end
+
+local function NewStroke(parent, color, thickness, transparency)
+    local s = Instance.new("UIStroke")
+    s.Color = color
+    s.Thickness = thickness
+    s.Transparency = transparency
+    s.Parent = parent
+    return s
+end
+
+local function NewButton(parent, y, height, text, textSize)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(1, -20, 0, height)
+    btn.Position = UDim2.fromOffset(10, y)
+    btn.BackgroundColor3 = Color3.fromRGB(27, 29, 35)
+    btn.BorderSizePixel = 0
+    btn.Text = text
+    btn.Font = Enum.Font.GothamMedium
+    btn.TextSize = textSize
+    btn.TextColor3 = Color3.fromRGB(210, 214, 224)
+    btn.AutoButtonColor = false
+    btn.Parent = parent
+    NewCorner(btn, 5)
+    local stroke = NewStroke(btn, Color3.fromRGB(52, 55, 66), 1, 0.25)
+    return btn, stroke
+end
+
+local function ApplyIconImage(iconBtn, fallbackLabel)
+    local sources = {
+        "rbxassetid://" .. ICON_ID,
+        "rbxthumb://type=Asset&id=" .. ICON_ID .. "&w=150&h=150",
+    }
+
+    local function trySource(idx)
+        if not IsCurrentRun() or not iconBtn.Parent then return end
+        local uri = sources[idx]
+        if not uri then
+            fallbackLabel.Visible = true
+            return
+        end
+        pcall(function()
+            iconBtn.Image = uri
+        end)
+    end
+
+    trySource(1)
+
+    iconBtn:GetPropertyChangedSignal("IsLoaded"):Connect(function()
+        if iconBtn.IsLoaded then
+            fallbackLabel.Visible = false
+        end
+    end)
+
+    task.delay(2.5, function()
+        if not IsCurrentRun() or not iconBtn.Parent then return end
+        if not iconBtn.IsLoaded then
+            trySource(2)
+        end
+    end)
+
+    task.delay(6, function()
+        if not IsCurrentRun() or not iconBtn.Parent then return end
+        fallbackLabel.Visible = not iconBtn.IsLoaded
+    end)
+end
+
+local function createAutoReelUI()
+    local playerGui = LocalPlayer:WaitForChild("PlayerGui")
+    for _, child in ipairs(playerGui:GetChildren()) do
+        if child.Name == "YakanAutoReelUI" then
+            child:Destroy()
+        end
+    end
+
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "YakanAutoReelUI"
+    gui.ResetOnSpawn = false
+    gui.DisplayOrder = 120
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    gui.Parent = playerGui
+
+    local iconBtn = Instance.new("ImageButton")
+    iconBtn.Name = "ToggleIcon"
+    iconBtn.Size = UDim2.fromOffset(42, 42)
+    iconBtn.Position = UDim2.new(0, 20, 0.5, -135)
+    iconBtn.BackgroundColor3 = Color3.fromRGB(22, 24, 30)
+    iconBtn.BorderSizePixel = 0
+    iconBtn.ScaleType = Enum.ScaleType.Crop
+    iconBtn.AutoButtonColor = false
+    iconBtn.Parent = gui
+    NewCorner(iconBtn, 10)
+    local iconStroke = NewStroke(iconBtn, Color3.fromRGB(82, 87, 104), 1, 0.2)
+
+    local fallbackLabel = Instance.new("TextLabel")
+    fallbackLabel.Size = UDim2.fromScale(1, 1)
+    fallbackLabel.BackgroundTransparency = 1
+    fallbackLabel.Text = "AR"
+    fallbackLabel.Font = Enum.Font.GothamBold
+    fallbackLabel.TextSize = 13
+    fallbackLabel.TextColor3 = Color3.fromRGB(220, 224, 235)
+    fallbackLabel.Parent = iconBtn
+
+    ApplyIconImage(iconBtn, fallbackLabel)
+
+    local panel = Instance.new("Frame")
+    panel.Name = "Panel"
+    panel.Size = UDim2.fromOffset(208, 174)
+    panel.Position = UDim2.new(0, 20, 0.5, -84)
+    panel.BackgroundColor3 = Color3.fromRGB(18, 19, 23)
+    panel.BorderSizePixel = 0
+    panel.Parent = gui
+    NewCorner(panel, 8)
+    NewStroke(panel, Color3.fromRGB(58, 61, 72), 1, 0.25)
+
+    local creditLabel = Instance.new("TextLabel")
+    creditLabel.Name = "Credit"
+    creditLabel.Size = UDim2.new(1, 0, 0, 16)
+    creditLabel.Position = UDim2.new(0, 0, 1, 3)
+    creditLabel.BackgroundTransparency = 1
+    creditLabel.Text = "Made by YaKan77"
+    creditLabel.Font = Enum.Font.GothamMedium
+    creditLabel.TextSize = 9.5
+    creditLabel.TextColor3 = Color3.fromRGB(150, 155, 168)
+    creditLabel.TextXAlignment = Enum.TextXAlignment.Center
+    creditLabel.Parent = panel
+
+    local header = Instance.new("TextButton")
+    header.Size = UDim2.new(1, -34, 0, 26)
+    header.Position = UDim2.fromOffset(10, 2)
+    header.BackgroundTransparency = 1
+    header.Text = "Auto Reel"
+    header.Font = Enum.Font.GothamBold
+    header.TextSize = 12
+    header.TextColor3 = Color3.fromRGB(235, 237, 242)
+    header.TextXAlignment = Enum.TextXAlignment.Left
+    header.AutoButtonColor = false
+    header.Active = true
+    header.Parent = panel
+
+    local closeBtn = Instance.new("TextButton")
+    closeBtn.Size = UDim2.fromOffset(20, 20)
+    closeBtn.Position = UDim2.new(1, -26, 0, 5)
+    closeBtn.BackgroundColor3 = Color3.fromRGB(28, 30, 36)
+    closeBtn.BorderSizePixel = 0
+    closeBtn.Text = "×"
+    closeBtn.Font = Enum.Font.GothamMedium
+    closeBtn.TextSize = 13
+    closeBtn.TextColor3 = Color3.fromRGB(165, 169, 180)
+    closeBtn.AutoButtonColor = false
+    closeBtn.Parent = panel
+    NewCorner(closeBtn, 4)
+
+    local toggleBtn, btnStroke = NewButton(panel, 30, 28, "Auto Reel Fish: OFF", 11.5)
+    local methodBtn, methodStroke = NewButton(panel, 63, 26, "Method: Normal", 11)
+    local antiLagBtn, antiLagStroke = NewButton(panel, 96, 28, "Anti Lag: OFF", 11.5)
+    local cleanRamBtn, cleanRamStroke = NewButton(panel, 130, 28, "Auto Clean RAM (5m): ON", 11)
+
+    local function refreshUI()
+        if State.AutoReelFish then
+            toggleBtn.Text = "Auto Reel Fish: ON"
+            toggleBtn.BackgroundColor3 = Color3.fromRGB(46, 94, 72)
+            toggleBtn.TextColor3 = Color3.fromRGB(242, 250, 245)
+            btnStroke.Color = Color3.fromRGB(86, 156, 122)
+        else
+            toggleBtn.Text = "Auto Reel Fish: OFF"
+            toggleBtn.BackgroundColor3 = Color3.fromRGB(27, 29, 35)
+            toggleBtn.TextColor3 = Color3.fromRGB(210, 214, 224)
+            btnStroke.Color = Color3.fromRGB(52, 55, 66)
+        end
+
+        methodBtn.Text = "Method: " .. State.ReelMethod
+        if State.ReelMethod == "Instant" then
+            methodBtn.BackgroundColor3 = Color3.fromRGB(58, 48, 86)
+            methodBtn.TextColor3 = Color3.fromRGB(240, 236, 255)
+            methodStroke.Color = Color3.fromRGB(122, 104, 178)
+        else
+            methodBtn.BackgroundColor3 = Color3.fromRGB(24, 26, 32)
+            methodBtn.TextColor3 = Color3.fromRGB(195, 200, 212)
+            methodStroke.Color = Color3.fromRGB(52, 55, 66)
+        end
+
+        if State.AntiLag then
+            antiLagBtn.Text = "Anti Lag: ON"
+            antiLagBtn.BackgroundColor3 = Color3.fromRGB(72, 66, 34)
+            antiLagBtn.TextColor3 = Color3.fromRGB(252, 248, 232)
+            antiLagStroke.Color = Color3.fromRGB(178, 158, 76)
+        else
+            antiLagBtn.Text = "Anti Lag: OFF"
+            antiLagBtn.BackgroundColor3 = Color3.fromRGB(27, 29, 35)
+            antiLagBtn.TextColor3 = Color3.fromRGB(210, 214, 224)
+            antiLagStroke.Color = Color3.fromRGB(52, 55, 66)
+        end
+
+        if State.AutoCleanRam then
+            cleanRamBtn.Text = "Auto Clean RAM (5m): ON"
+            cleanRamBtn.BackgroundColor3 = Color3.fromRGB(38, 68, 78)
+            cleanRamBtn.TextColor3 = Color3.fromRGB(234, 248, 252)
+            cleanRamStroke.Color = Color3.fromRGB(84, 152, 174)
+        else
+            cleanRamBtn.Text = "Auto Clean RAM (5m): OFF"
+            cleanRamBtn.BackgroundColor3 = Color3.fromRGB(27, 29, 35)
+            cleanRamBtn.TextColor3 = Color3.fromRGB(210, 214, 224)
+            cleanRamStroke.Color = Color3.fromRGB(52, 55, 66)
+        end
+
+        if State.AutoReelFish or State.AntiLag or State.AutoCleanRam then
+            iconStroke.Color = Color3.fromRGB(86, 156, 122)
+        else
+            iconStroke.Color = Color3.fromRGB(82, 87, 104)
+        end
+    end
+
+    toggleBtn.Activated:Connect(function()
+        State.AutoReelFish = not State.AutoReelFish
+        Runtime.LastInstantFinish = nil
+        if State.AutoReelFish then
+            BindReelAssist()
+        else
+            UnbindReelAssist()
+            RestoreMinigameSpeed()
+        end
+        refreshUI()
+    end)
+
+    methodBtn.Activated:Connect(function()
+        State.ReelMethod = GetNextItem(ReelMethods, State.ReelMethod)
+        Runtime.LastInstantFinish = nil
+        refreshUI()
+    end)
+
+    antiLagBtn.Activated:Connect(function()
+        State.AntiLag = not State.AntiLag
+        if State.AntiLag then
+            ApplyAntiLag()
+        else
+            RestoreAntiLag()
+        end
+        refreshUI()
+    end)
+
+    cleanRamBtn.Activated:Connect(function()
+        State.AutoCleanRam = not State.AutoCleanRam
+        if State.AutoCleanRam then
+            PerformRamClean()
+        end
+        refreshUI()
+    end)
+
+    local iconDragging, iconMoved = false, false
+    local iconDragStart, iconStartPos, iconTouch
+
+    iconBtn.InputBegan:Connect(function(input)
+        local t = input.UserInputType
+        if t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.Touch then
+            iconDragging = true
+            iconMoved = false
+            iconDragStart = input.Position
+            iconStartPos = iconBtn.Position
+            iconTouch = (t == Enum.UserInputType.Touch) and input or nil
+        end
+    end)
+
+    iconBtn.Activated:Connect(function()
+        if iconMoved then return end
+        panel.Visible = not panel.Visible
+    end)
+
+    local panelDragging = false
+    local panelDragStart, panelStartPos, panelTouch
+
+    header.InputBegan:Connect(function(input)
+        local t = input.UserInputType
+        if t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.Touch then
+            panelDragging = true
+            panelDragStart = input.Position
+            panelStartPos = panel.Position
+            panelTouch = (t == Enum.UserInputType.Touch) and input or nil
+        end
+    end)
+
+    local connections = {}
+    local function connect(sig, fn)
+        local c = sig:Connect(fn)
+        table.insert(connections, c)
+        return c
+    end
+
+    connect(UserInputService.InputChanged, function(input)
+        local cam = workspace.CurrentCamera
+        local vp = cam and cam.ViewportSize
+        if not vp then return end
+
+        if iconDragging and iconBtn.Parent then
+            local isMove = input.UserInputType == Enum.UserInputType.MouseMovement or input == iconTouch
+            if isMove then
+                local delta = input.Position - iconDragStart
+                if delta.Magnitude > 6 then iconMoved = true end
+                local size = iconBtn.AbsoluteSize
+                local x = math.clamp(iconStartPos.X.Offset + delta.X, 6, math.max(6, vp.X - size.X - 6))
+                local y = math.clamp(iconStartPos.Y.Offset + delta.Y, 6, math.max(6, vp.Y - size.Y - 6))
+                iconBtn.Position = UDim2.fromOffset(x, y)
+            end
+        end
+
+        if panelDragging and panel.Parent then
+            local isMove = input.UserInputType == Enum.UserInputType.MouseMovement or input == panelTouch
+            if isMove then
+                local delta = input.Position - panelDragStart
+                local size = panel.AbsoluteSize
+                local x = math.clamp(panelStartPos.X.Offset + delta.X, 6, math.max(6, vp.X - size.X - 6))
+                local y = math.clamp(panelStartPos.Y.Offset + delta.Y, 6, math.max(6, vp.Y - size.Y - 24))
+                panel.Position = UDim2.fromOffset(x, y)
+            end
+        end
+    end)
+
+    connect(UserInputService.InputEnded, function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input == iconTouch then
+            iconDragging = false
+            iconTouch = nil
+        end
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input == panelTouch then
+            panelDragging = false
+            panelTouch = nil
+        end
+    end)
+
+    closeBtn.Activated:Connect(function()
+        panel.Visible = false
+    end)
+
+    refreshUI()
+
+    Env.YakanReelGuiCleanup = function()
+        State.AutoReelFish = false
+        State.AntiLag = false
+        State.AutoCleanRam = false
+        Runtime.LastInstantFinish = nil
+        Runtime.InstantFinishBusy = false
+        RestoreMinigameSpeed()
+        RestoreAntiLag()
+        UnbindReelAssist()
+        for _, c in ipairs(connections) do c:Disconnect() end
+        table.clear(connections)
+        if gui.Parent then gui:Destroy() end
+        if Env.YakanReelGuiRun == ThisRun then
+            Env.YakanReelGuiRun = nil
+            Env.YakanReelGuiCleanup = nil
+        end
+    end
+end
+
+createAutoReelUI()
